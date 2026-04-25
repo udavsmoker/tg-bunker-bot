@@ -1,0 +1,26 @@
+name: Deploy Bunker Bot
+
+on:
+  push:
+    branches:
+      - main
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: SSH and Deploy
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          script: |
+            cd /home/${{ secrets.SSH_USER }}/stuff/tg-bunker-bot
+            
+            git pull origin main
+            
+            source venv/bin/activate
+            pip install .
+            
+            sudo systemctl restart bunkerbot.service
