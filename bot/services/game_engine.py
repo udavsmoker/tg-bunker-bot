@@ -1,0 +1,506 @@
+import json
+import logging
+import random
+from pathlib import Path
+from typing import Any, Optional
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from database.models import CardCategory, GameSession, GameState, Player
+from database.repositories.cards import CardRepository
+from database.repositories.game import GameRepository
+from database.repositories.player import PlayerRepository
+
+logger = logging.getLogger(__name__)
+
+# Path to card data files - use resolve() for absolute path
+CARDS_DIR = Path(__file__).resolve().parent.parent.parent / "data" / "cards"
+
+
+def load_global_cards(category: str) -> list[Any]:
+    """Load cards from JSON file."""
+    file_path = CARDS_DIR / f"{category}.json"
+    if not file_path.exists():
+        logger.error(f"Card file not found: {file_path}")
+        return []
+    try:
+        with open(file_path, encoding="utf-8") as f:
+            data = json.load(f)
+            logger.debug(f"Loaded {len(data)} cards from {category}.json")
+            return data
+    except Exception as e:
+        logger.error(f"Failed to load {file_path}: {e}")
+        return []
+
+
+# Survivor count based on player count
+SURVIVOR_TABLE = {
+    4: 2,
+    5: 2,
+    6: 2,
+    7: 3,
+    8: 3,
+    9: 4,
+    10: 4,
+    11: 5,
+    12: 5,
+}
+
+
+def get_survivor_count(player_count: int) -> int:
+    """Get bunker capacity (survivors) for given player count."""
+    return SURVIVOR_TABLE.get(player_count, max(2, player_count // 2))
+
+
+def get_kick_allowed_round(player_count: int) -> int:
+    """Get the round from which kicking is allowed."""
+    if player_count <= 5:
+        return 4  # Need more info with fewer players
+    return 3
+
+
+class GameEngine:
+    def __init__(self, session: AsyncSession):
+        self.session = session
+        self.game_repo = GameRepository(session)
+        self.player_repo = PlayerRepository(session)
+        self.card_repo = CardRepository(session)
+
+    async def get_card_pool(
+        self, chat_id: int, category: CardCategory
+    ) -> list[str]:
+        """Get combined card pool: global + custom cards for this chat."""
+        # Load global cards
+        global_cards = load_global_cards(category.value)
+
+        # Load custom cards for this specific chat
+        custom_cards = await self.card_repo.get_by_chat_and_category(
+            chat_id, category
+        )
+        custom_texts = [c.text for c in custom_cards]
+
+        return global_cards + custom_texts
+
+    async def generate_cataclysm(self, chat_id: int) -> str:
+        """Generate a random cataclysm for the game."""
+        pool = await self.get_card_pool(chat_id, CardCategory.CATACLYSM)
+        if not pool:
+            return "Ядерная война уничтожила большую часть человечества"
+        return random.choice(pool)
+
+    async def generate_bunker(self, chat_id: int) -> str:
+        """Generate random bunker conditions."""
+        pool = await self.get_card_pool(chat_id, CardCategory.BUNKER)
+        if not pool:
+            return "Стандартный бункер на 1 год, запасы еды и воды ограничены"
+        return random.choice(pool)
+
+    async def generate_character(self, chat_id: int) -> dict[str, Any]:
+        """Generate a complete character card set for a player."""
+        character: dict[str, Any] = {}
+
+        # Profession
+        professions = await self.get_card_pool(chat_id, CardCategory.PROFESSION)
+        character["profession"] = random.choice(professions) if professions else "Неизвестно"
+
+        # Age and Gender (bio - revealed together in round 1)
+        character["age"] = random.randint(1, 100)
+        character["gender"] = random.choice(["Мужчина", "Женщина"])
+
+        # Health
+        health_pool = await self.get_card_pool(chat_id, CardCategory.HEALTH)
+        character["health"] = random.choice(health_pool) if health_pool else "Абсолютно здоров"
+
+        # Phobia
+        phobia_pool = await self.get_card_pool(chat_id, CardCategory.PHOBIA)
+        character["phobia"] = random.choice(phobia_pool) if phobia_pool else "Отсутствует"
+
+        # Trait
+        trait_pool = await self.get_card_pool(chat_id, CardCategory.TRAIT)
+        character["trait"] = random.choice(trait_pool) if trait_pool else "Обычный человек"
+
+        # Hobby
+        hobby_pool = await self.get_card_pool(chat_id, CardCategory.HOBBY)
+        character["hobby"] = random.choice(hobby_pool) if hobby_pool else "Без хобби"
+
+        # Baggage
+        baggage_pool = await self.get_card_pool(chat_id, CardCategory.BAGGAGE)
+        character["baggage"] = random.choice(baggage_pool) if baggage_pool else "Пустой рюкзак"
+
+        return character
+
+    async def start_game(
+        self, game_session_id: int
+    ) -> tuple[str, str, list[Player]]:
+        """
+        Start the game: generate cataclysm, bunker, and character cards.
+        Returns (cataclysm, bunker, players_with_cards).
+        """
+        game = await self.game_repo.get_by_id(game_session_id)
+        if not game:
+            raise ValueError("Game not found")
+
+        # Generate global scenario
+        cataclysm = await self.generate_cataclysm(game.chat_id)
+        bunker = await self.generate_bunker(game.chat_id)
+
+        # Update game with scenario
+        await self.game_repo.update(
+            game_session_id,
+            cataclysm=cataclysm,
+            bunker_condition=bunker,
+            state=GameState.ROUND_REVEAL,
+            current_round=1,
+        )
+
+        # Generate character cards for all players
+        players = await self.player_repo.get_alive_players(game_session_id)
+        used_professions: set[str] = set()
+
+        for player in players:
+            character = await self.generate_character(game.chat_id)
+
+            # Try to avoid duplicate professions
+            attempts = 0
+            while character["profession"] in used_professions and attempts < 10:
+                professions = await self.get_card_pool(
+                    game.chat_id, CardCategory.PROFESSION
+                )
+                available = [p for p in professions if p not in used_professions]
+                if available:
+                    character["profession"] = random.choice(available)
+                    break
+                attempts += 1
+
+            used_professions.add(character["profession"])
+
+            await self.player_repo.update(
+                player.id,
+                character_data=character,
+                revealed_cards=[],
+                has_revealed_this_round=False,
+            )
+
+        # Refresh players with updated data
+        players = await self.player_repo.get_alive_players(game_session_id)
+        return cataclysm, bunker, players
+
+    async def process_reveal(
+        self, player_id: int, card_key: str
+    ) -> tuple[str, str]:
+        """
+        Process a card reveal. Returns (card_key, card_value).
+        For 'bio' reveals both gender and age together.
+        """
+        player = await self.player_repo.get_by_id(player_id)
+        if not player:
+            raise ValueError("Player not found")
+
+        character_data = player.character_data or {}
+        revealed_cards = list(player.revealed_cards or [])
+
+        # Handle bio (gender + age) as single reveal
+        if card_key == "bio":
+            if "bio" in revealed_cards:
+                raise ValueError("Card already revealed")
+            gender = character_data.get("gender", "?")
+            age = character_data.get("age", "?")
+            card_value = f"{gender}, {age} лет"
+            revealed_cards.append("bio")
+        elif card_key in revealed_cards:
+            raise ValueError("Card already revealed")
+        else:
+            card_value = str(character_data.get(card_key, "Неизвестно"))
+            revealed_cards.append(card_key)
+
+        await self.player_repo.update(
+            player_id,
+            revealed_cards=revealed_cards,
+            has_revealed_this_round=True,
+        )
+
+        return card_key, card_value
+
+    async def get_unrevealed_cards(self, player_id: int) -> list[str]:
+        """Get list of card keys that haven't been revealed yet."""
+        player = await self.player_repo.get_by_id(player_id)
+        if not player:
+            return []
+
+        # Available cards (bio is gender+age combined)
+        all_cards = ["profession", "health", "phobia", "trait", "hobby", "baggage"]
+        revealed = player.revealed_cards or []
+        return [c for c in all_cards if c not in revealed]
+
+    async def check_all_revealed(self, game_session_id: int) -> bool:
+        """Check if all alive players have revealed this round."""
+        players = await self.player_repo.get_alive_players(game_session_id)
+        return all(p.has_revealed_this_round for p in players)
+
+    async def get_pending_reveals(self, game_session_id: int) -> list[Player]:
+        """Get list of players who haven't revealed this round."""
+        players = await self.player_repo.get_alive_players(game_session_id)
+        return [p for p in players if not p.has_revealed_this_round]
+
+    async def advance_to_discussion(self, game_session_id: int) -> None:
+        """Move game to discussion phase."""
+        await self.game_repo.update(
+            game_session_id, state=GameState.ROUND_DISCUSSION
+        )
+
+    async def advance_to_voting(self, game_session_id: int) -> None:
+        """Move game to voting phase."""
+        await self.game_repo.update(game_session_id, state=GameState.VOTING)
+
+    async def advance_to_next_round(self, game_session_id: int) -> int:
+        """
+        Move to next round. Returns new round number.
+        """
+        game = await self.game_repo.get_by_id(game_session_id)
+        if not game:
+            raise ValueError("Game not found")
+
+        new_round = game.current_round + 1
+
+        # Reset reveal flags for all alive players
+        players = await self.player_repo.get_alive_players(game_session_id)
+        for player in players:
+            await self.player_repo.update(
+                player.id, has_revealed_this_round=False
+            )
+
+        await self.game_repo.update(
+            game_session_id,
+            current_round=new_round,
+            state=GameState.ROUND_REVEAL,
+        )
+
+        return new_round
+
+    async def exile_player(self, user_id: int, game_session_id: int) -> bool:
+        """Mark a player as exiled. Returns True if successful."""
+        player = await self.player_repo.get_by_user_and_game(
+            user_id, game_session_id
+        )
+        if not player:
+            return False
+
+        await self.player_repo.update(player.id, is_exiled=True, is_alive=False)
+        return True
+
+    async def kick_player(self, user_id: int, game_session_id: int) -> bool:
+        """Kick a player (for AFK). Marks them as not alive."""
+        player = await self.player_repo.get_by_user_and_game(
+            user_id, game_session_id
+        )
+        if not player:
+            return False
+
+        await self.player_repo.update(player.id, is_alive=False)
+        return True
+
+    async def force_reveal_for_round(
+        self, user_id: int, game_session_id: int
+    ) -> Optional[tuple[str, str]]:
+        """Force reveal the appropriate card for current round."""
+        player = await self.player_repo.get_by_user_and_game(
+            user_id, game_session_id
+        )
+        if not player:
+            return None
+
+        game = await self.game_repo.get_by_id(game_session_id)
+        if not game:
+            return None
+
+        # Round 1: bio, Round 2: profession, Round 3+: random
+        if game.current_round == 1:
+            card_key = "bio"
+        elif game.current_round == 2:
+            card_key = "profession"
+        else:
+            unrevealed = await self.get_unrevealed_cards(player.id)
+            if not unrevealed:
+                return None
+            card_key = random.choice(unrevealed)
+
+        return await self.process_reveal(player.id, card_key)
+
+    async def check_game_end(self, game_session_id: int) -> tuple[bool, str]:
+        """
+        Check if game should end.
+        Returns (is_ended, reason).
+        """
+        players = await self.player_repo.get_alive_players(game_session_id)
+        alive_count = len(players)
+
+        all_players = await self.player_repo.get_all_players(game_session_id)
+        original_count = len(all_players)
+
+        # Get survivor count from table
+        bunker_capacity = get_survivor_count(original_count)
+
+        if alive_count <= bunker_capacity:
+            return True, f"В бункере осталось {alive_count} выживших!"
+
+        if alive_count < 2:
+            return True, "Недостаточно игроков для продолжения!"
+
+        return False, ""
+
+    async def end_game(self, game_session_id: int, bot=None) -> None:
+        """End the game."""
+        from bot.services.phase_manager import cleanup_game_state
+        game = await self.game_repo.get_by_id(game_session_id)
+        if game and game.scenario_message_id and bot:
+            try:
+                await bot.unpin_chat_message(game.chat_id, game.scenario_message_id)
+            except Exception:
+                pass
+                
+        await self.game_repo.update(game_session_id, state=GameState.GAME_OVER)
+        cleanup_game_state(game_session_id)
+
+
+# Card emoji mapping for consistent visuals
+CARD_EMOJI = {
+    "bio": "👤",
+    "profession": "💼",
+    "health": "❤️",
+    "phobia": "😨",
+    "trait": "🎭",
+    "hobby": "🎯",
+    "baggage": "🎒",
+}
+
+CARD_LABELS = {
+    "bio": "Пол/Возраст",
+    "profession": "Профессия",
+    "health": "Здоровье",
+    "phobia": "Фобия",
+    "trait": "Черта характера",
+    "hobby": "Хобби",
+    "baggage": "Багаж",
+}
+
+
+def format_character_card(character: dict, revealed: list[str]) -> str:
+    """Format a character card for display in DMs with clear visual styling."""
+    lines = ["🎭 <b>Ваш персонаж</b>", "━━━━━━━━━━━━━━━"]
+
+    def fmt(key: str, value: Any) -> str:
+        emoji = CARD_EMOJI.get(key, "📋")
+        label = CARD_LABELS.get(key, key)
+        is_revealed = key in revealed or (key in ("age", "gender") and "bio" in revealed)
+        if is_revealed:
+            return f"✅ {emoji} <b>{label}:</b> {value}"
+        return f"🔒 {emoji} <b>{label}:</b> <tg-spoiler>{value}</tg-spoiler>"
+
+    # Bio (gender + age shown together)
+    gender = character.get("gender", "?")
+    age = character.get("age", "?")
+    bio_value = f"{gender}, {age} лет"
+    bio_revealed = "bio" in revealed
+    if bio_revealed:
+        lines.append(f"✅ 👤 <b>Пол/Возраст:</b> {bio_value}")
+    else:
+        lines.append(f"🔒 👤 <b>Пол/Возраст:</b> <tg-spoiler>{bio_value}</tg-spoiler>")
+
+    lines.append(fmt("profession", character.get("profession", "?")))
+    lines.append(fmt("health", character.get("health", "?")))
+    lines.append(fmt("phobia", character.get("phobia", "?")))
+    lines.append(fmt("trait", character.get("trait", "?")))
+    lines.append(fmt("hobby", character.get("hobby", "?")))
+    lines.append(fmt("baggage", character.get("baggage", "?")))
+
+    lines.append("━━━━━━━━━━━━━━━")
+    revealed_count = len([r for r in revealed if r != "bio"]) + (1 if "bio" in revealed else 0)
+    lines.append(f"📊 Раскрыто: {revealed_count}/7")
+
+    return "\n".join(lines)
+
+
+def format_revealed_info(player: Player) -> str:
+    """Format publicly revealed info about a player for group chat."""
+    if not player.character_data:
+        return "Информация недоступна"
+
+    revealed = player.revealed_cards or []
+    character = player.character_data
+
+    display_name = f"@{player.username}" if player.username else player.first_name
+    lines = [f"<b>{display_name}</b>"]
+
+    # Bio (gender + age)
+    if "bio" in revealed:
+        gender = character.get("gender", "?")
+        age = character.get("age", "?")
+        lines.append(f"  👤 {gender}, {age} лет")
+
+    if "profession" in revealed:
+        lines.append(f"  💼 {character.get('profession', '?')}")
+    if "health" in revealed:
+        lines.append(f"  ❤️ {character.get('health', '?')}")
+    if "phobia" in revealed:
+        lines.append(f"  😨 {character.get('phobia', '?')}")
+    if "trait" in revealed:
+        lines.append(f"  🎭 {character.get('trait', '?')}")
+    if "hobby" in revealed:
+        lines.append(f"  🎯 {character.get('hobby', '?')}")
+    if "baggage" in revealed:
+        lines.append(f"  🎒 {character.get('baggage', '?')}")
+
+    if len(lines) == 1:
+        return f"{display_name}: <i>ещё ничего не раскрыто</i>"
+
+    return "\n".join(lines)
+
+
+def format_full_card(player: Player, is_survivor: bool = False) -> str:
+    """Format complete character card for game end reveal."""
+    if not player.character_data:
+        return "Информация недоступна"
+
+    character = player.character_data
+    display_name = f"@{player.username}" if player.username else player.first_name
+
+    status = "🏆 ВЫЖИЛ" if is_survivor else "💀 Изгнан"
+    gender = character.get("gender", "?")
+    age = character.get("age", "?")
+
+    lines = [
+        f"<b>{display_name}</b> — {status}",
+        f"  👤 {gender}, {age} лет",
+        f"  💼 {character.get('profession', '?')}",
+        f"  ❤️ {character.get('health', '?')}",
+        f"  😨 {character.get('phobia', '?')}",
+        f"  🎭 {character.get('trait', '?')}",
+        f"  🎯 {character.get('hobby', '?')}",
+        f"  🎒 {character.get('baggage', '?')}",
+    ]
+
+    return "\n".join(lines)
+
+
+def format_game_status(
+    current_round: int,
+    alive_count: int,
+    total_players: int,
+    bunker_capacity: int,
+) -> str:
+    """Format current game status bar."""
+    # Estimate total rounds (roughly players - survivors + 2 initial rounds)
+    estimated_rounds = total_players - bunker_capacity + 2
+
+    # Simple progress indicator
+    to_exile = alive_count - bunker_capacity
+    progress = f"{'💀' * (total_players - alive_count)}{'👤' * alive_count}"
+
+    return (
+        f"📊 <b>Статус игры</b>\n\n"
+        f"🔄 Раунд: {current_round}/~{estimated_rounds}\n"
+        f"👥 Живых: {alive_count}/{total_players}\n"
+        f"🏠 Мест в бункере: {bunker_capacity}\n"
+        f"⚰️ Осталось изгнать: {to_exile}\n\n"
+        f"{progress}"
+    )

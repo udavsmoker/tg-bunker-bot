@@ -1,0 +1,26 @@
+[project]
+name = "bunker-bot"
+version = "1.0.0"
+description = "Telegram bot for the Bunker social deduction game"
+requires-python = ">=3.11"
+dependencies = [
+    "aiogram>=3.4.0",
+    "sqlalchemy[asyncio]>=2.0.0",
+    "aiosqlite>=0.19.0",
+    "asyncpg>=0.29.0",
+    "pydantic-settings>=2.0.0",
+    "alembic>=1.13.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.23.0",
+]
+
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["bot*", "database*"]
