@@ -56,8 +56,9 @@ class PlayerRepository:
                 Player.user_id == user_id,
                 GameSession.state != GameState.GAME_OVER,
             )
+            .order_by(GameSession.id.desc())
         )
-        return result.scalar_one_or_none()
+        return result.scalars().first()
 
     async def get_all_players(self, game_session_id: int) -> list[Player]:
         result = await self.session.execute(

@@ -54,47 +54,58 @@ import time
 _add_card_timestamps: dict[int, list[float]] = {}
 
 
+# Async lock to prevent simultaneous /game creations in the same chat
+_game_creation_locks: dict[int, asyncio.Lock] = {}
+
+
+def get_game_creation_lock(chat_id: int) -> asyncio.Lock:
+    if chat_id not in _game_creation_locks:
+        _game_creation_locks[chat_id] = asyncio.Lock()
+    return _game_creation_locks[chat_id]
+
+
 @router.message(Command("game"))
 async def cmd_game(message: Message, bot: Bot, session: AsyncSession) -> None:
     """Create a new game lobby in the group."""
     if not message.from_user:
         return
 
-    game_repo = GameRepository(session)
+    async with get_game_creation_lock(message.chat.id):
+        game_repo = GameRepository(session)
 
-    # Check if there's already an active game in this chat
-    existing_game = await game_repo.get_active_by_chat(message.chat.id)
-    if existing_game:
-        await message.reply(
-            "⚠️ В этом чате уже есть активная игра!\n"
-            "Дождитесь её завершения или используйте /cancel для отмены."
+        # Check if there's already an active game in this chat
+        existing_game = await game_repo.get_active_by_chat(message.chat.id)
+        if existing_game:
+            await message.reply(
+                "⚠️ В этом чате уже есть активная игра!\n"
+                "Дождитесь её завершения или используйте /cancel для отмены."
+            )
+            return
+
+        # Create new game session
+        game = await game_repo.create(
+            chat_id=message.chat.id,
+            creator_user_id=message.from_user.id,
         )
-        return
 
-    # Create new game session
-    game = await game_repo.create(
-        chat_id=message.chat.id,
-        creator_user_id=message.from_user.id,
-    )
+        bot_info = await bot.get_me()
+        keyboard = lobby_with_start_keyboard(game.id, bot_info.username or "")
 
-    bot_info = await bot.get_me()
-    keyboard = lobby_with_start_keyboard(game.id, bot_info.username or "")
+        lobby_msg = await message.answer(
+            f"🎮 <b>Новая игра «Бункер» создана!</b>\n\n"
+            f"👤 Создатель: {message.from_user.mention_html()}\n"
+            f"👥 Игроков: 0/{MAX_PLAYERS}\n\n"
+            f"Нажмите кнопку ниже, чтобы присоединиться.\n"
+            f"Минимум игроков для старта: {MIN_PLAYERS}",
+            reply_markup=keyboard,
+            parse_mode="HTML",
+        )
 
-    lobby_msg = await message.answer(
-        f"🎮 <b>Новая игра «Бункер» создана!</b>\n\n"
-        f"👤 Создатель: {message.from_user.mention_html()}\n"
-        f"👥 Игроков: 0/{MAX_PLAYERS}\n\n"
-        f"Нажмите кнопку ниже, чтобы присоединиться.\n"
-        f"Минимум игроков для старта: {MIN_PLAYERS}",
-        reply_markup=keyboard,
-        parse_mode="HTML",
-    )
+        # Save lobby message ID for later updates
+        await game_repo.update(game.id, lobby_message_id=lobby_msg.message_id)
 
-    # Save lobby message ID for later updates
-    await game_repo.update(game.id, lobby_message_id=lobby_msg.message_id)
-
-    # Start lobby timeout task
-    asyncio.create_task(lobby_timeout_task(game.id, message.chat.id, bot))
+        # Start lobby timeout task
+        asyncio.create_task(lobby_timeout_task(game.id, message.chat.id, bot))
 
 
 async def lobby_timeout_task(game_id: int, chat_id: int, bot: Bot) -> None:

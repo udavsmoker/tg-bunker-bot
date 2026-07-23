@@ -35,12 +35,14 @@ class GameRepository:
     async def get_active_by_chat(self, chat_id: int) -> Optional[GameSession]:
         """Get active (non-finished) game for a chat."""
         result = await self.session.execute(
-            select(GameSession).where(
+            select(GameSession)
+            .where(
                 GameSession.chat_id == chat_id,
                 GameSession.state != GameState.GAME_OVER,
             )
+            .order_by(GameSession.id.desc())
         )
-        return result.scalar_one_or_none()
+        return result.scalars().first()
 
     async def update_state(self, game_id: int, state: GameState) -> None:
         await self.session.execute(
