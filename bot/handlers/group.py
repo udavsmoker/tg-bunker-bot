@@ -109,7 +109,7 @@ async def cmd_game(message: Message, bot: Bot, session: AsyncSession) -> None:
 
 
 async def lobby_timeout_task(game_id: int, chat_id: int, bot: Bot) -> None:
-    """Cancel lobby after timeout if no players joined."""
+    """Cancel lobby after timeout if game hasn't started."""
     await asyncio.sleep(LOBBY_TIMEOUT_SECONDS)
 
     async with async_session_factory() as session:
@@ -120,41 +120,63 @@ async def lobby_timeout_task(game_id: int, chat_id: int, bot: Bot) -> None:
         if not game or game.state != GameState.LOBBY:
             return
 
+        # Auto-cancel lobby regardless of player count
+        from bot.services.phase_manager import cleanup_game_state
+        cleanup_game_state(game_id)
+        await game_repo.update(game_id, state=GameState.GAME_OVER)
+        await session.commit()
+
         players = await player_repo.get_all_players(game_id)
         if len(players) == 0:
-            from bot.services.phase_manager import cleanup_game_state
-            cleanup_game_state(game_id)
-            await game_repo.update(game_id, state=GameState.GAME_OVER)
-            await session.commit()
+            msg = "⏰ <b>Время вышло!</b>\nНикто не присоединился. Лобби закрыто."
+        else:
+            msg = (
+                f"⏰ <b>Время вышло!</b>\n"
+                f"Игра не была запущена. Лобби закрыто.\n"
+                f"Используйте /game чтобы создать новую игру."
+            )
 
-            try:
-                await bot.send_message(
-                    chat_id,
-                    "⏰ <b>Время вышло!</b>\nНикто не присоединился. Лобби закрыто.",
-                    parse_mode="HTML",
-                )
-            except Exception as e:
-                logger.warning(f"Could not send timeout message: {e}")
+        try:
+            await bot.send_message(chat_id, msg, parse_mode="HTML")
+        except Exception as e:
+            logger.warning(f"Could not send timeout message: {e}")
 
 
 @router.message(Command("cancel"))
 async def cmd_cancel(message: Message, session: AsyncSession) -> None:
-    """Cancel the current game (only creator or admins)."""
+    """Cancel the current game (creator, admins, or any player in lobby)."""
     if not message.from_user:
         return
 
     game_repo = GameRepository(session)
+    player_repo = PlayerRepository(session)
     game = await game_repo.get_active_by_chat(message.chat.id)
 
     if not game:
         await message.reply("❌ В этом чате нет активной игры.")
         return
 
+    # Permission check: creator and admins can always cancel.
+    # During LOBBY, any joined player can also cancel.
     if message.from_user.id != game.creator_user_id:
-        member = await message.chat.get_member(message.from_user.id)
-        if member.status not in ("administrator", "creator"):
-            await message.reply("⚠️ Только создатель игры или админ может отменить игру.")
-            return
+        is_admin = False
+        try:
+            member = await message.chat.get_member(message.from_user.id)
+            is_admin = member.status in ("administrator", "creator")
+        except Exception:
+            pass
+
+        if not is_admin:
+            if game.state != GameState.LOBBY:
+                await message.reply("⚠️ Только создатель игры или админ может отменить начатую игру.")
+                return
+            # In lobby — check if user is a joined player
+            player = await player_repo.get_by_user_and_game(
+                message.from_user.id, game.id
+            )
+            if not player:
+                await message.reply("⚠️ Только участники, создатель или админ могут отменить лобби.")
+                return
 
     from bot.keyboards.inline import confirm_cancel_keyboard
 
@@ -184,16 +206,27 @@ async def cancel_game_callback(
         await callback.answer("❌ Игра не найдена.", show_alert=True)
         return
 
-    # Check permissions
+    # Check permissions: creator and admins can always cancel.
+    # During LOBBY, any joined player can also cancel.
     if callback.from_user.id != game.creator_user_id:
+        is_admin = False
         try:
             member = await bot.get_chat_member(game.chat_id, callback.from_user.id)
-            if member.status not in ("administrator", "creator"):
-                await callback.answer("⚠️ Только создатель игры или админ может отменить игру.", show_alert=True)
-                return
+            is_admin = member.status in ("administrator", "creator")
         except Exception:
-            await callback.answer("⚠️ Нет прав для отмены игры.", show_alert=True)
-            return
+            pass
+
+        if not is_admin:
+            if game.state != GameState.LOBBY:
+                await callback.answer("⚠️ Только создатель или админ может отменить начатую игру.", show_alert=True)
+                return
+            player_repo = PlayerRepository(session)
+            player = await player_repo.get_by_user_and_game(
+                callback.from_user.id, callback_data.game_id
+            )
+            if not player:
+                await callback.answer("⚠️ Только участники, создатель или админ могут отменить лобби.", show_alert=True)
+                return
 
     if callback_data.confirm:
         from bot.services.phase_manager import cleanup_game_state
