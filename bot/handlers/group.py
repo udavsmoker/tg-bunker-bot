@@ -79,7 +79,7 @@ async def safety_net_unpin_task(
     """Safety net task to unpin message after long delay (default 3 hours) in case game cleanup fails."""
     await asyncio.sleep(delay_seconds)
     try:
-        await bot.unpin_chat_message(chat_id, message_id)
+        await bot.unpin_chat_message(chat_id=chat_id, message_id=message_id)
     except Exception:
         pass
 
@@ -184,7 +184,7 @@ async def lobby_timeout_task(game_id: int, chat_id: int, bot: Bot) -> None:
         # Unpin lobby message if pinned
         if game.lobby_message_id:
             try:
-                await bot.unpin_chat_message(chat_id, game.lobby_message_id)
+                await bot.unpin_chat_message(chat_id=chat_id, message_id=game.lobby_message_id)
             except Exception:
                 pass
 
@@ -309,7 +309,7 @@ async def cancel_game_callback(
         for msg_id in (game.lobby_message_id, game.scenario_message_id, game.vote_message_id, game.reveal_message_id):
             if msg_id:
                 try:
-                    await bot.unpin_chat_message(game.chat_id, msg_id)
+                    await bot.unpin_chat_message(chat_id=game.chat_id, message_id=msg_id)
                 except Exception:
                     pass
 
@@ -627,7 +627,7 @@ async def start_game_callback(
     # Unpin lobby message if pinned
     if game.lobby_message_id:
         try:
-            await bot.unpin_chat_message(game.chat_id, game.lobby_message_id)
+            await bot.unpin_chat_message(chat_id=game.chat_id, message_id=game.lobby_message_id)
         except Exception:
             pass
 

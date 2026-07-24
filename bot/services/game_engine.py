@@ -354,7 +354,7 @@ class GameEngine:
             for msg_id in (game.lobby_message_id, game.scenario_message_id, game.vote_message_id, game.reveal_message_id):
                 if msg_id:
                     try:
-                        await bot.unpin_chat_message(game.chat_id, msg_id)
+                        await bot.unpin_chat_message(chat_id=game.chat_id, message_id=msg_id)
                     except Exception:
                         pass
                 
