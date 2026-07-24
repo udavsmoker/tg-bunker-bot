@@ -158,7 +158,7 @@ async def check_phase_advance(game_id: int, bot: Bot, session: AsyncSession) -> 
         parse_mode="HTML",
     )
 
-    await asyncio.sleep(MESSAGE_DELAY)
+    await asyncio.sleep(3)
 
     # Round 1 and 2: no voting, transition timer then next round
     if game.current_round <= 2:
@@ -504,6 +504,7 @@ async def start_voting(game_id: int, bot: Bot, session: AsyncSession) -> None:
 
         await asyncio.sleep(MESSAGE_DELAY)
 
+        failed_voters = []
         for player in players:
             candidates = await voting_service.get_votable_players(
                 game_id, exclude_user_id=player.user_id
@@ -520,6 +521,19 @@ async def start_voting(game_id: int, bot: Bot, session: AsyncSession) -> None:
                     await asyncio.sleep(MESSAGE_DELAY)
                 except Exception as e:
                     logger.error(f"Could not send vote to {player.user_id}: {e}")
+                    failed_voters.append(player)
+
+        if failed_voters:
+            names = ", ".join(f"@{p.username}" if p.username else p.first_name for p in failed_voters)
+            try:
+                await bot.send_message(
+                    game.chat_id,
+                    f"⚠️ <b>Не удалось отправить меню голосования:</b> {names}\n"
+                    f"Пожалуйста, откройте ЛС с ботом!",
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
 
         bot_info = await bot.get_me()
         dm_hint_msg = await bot.send_message(

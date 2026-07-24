@@ -112,6 +112,12 @@ async def cmd_start_deep_link(
         first_name=message.from_user.first_name or "Игрок",
     )
 
+    try:
+        from bot.handlers.group import update_lobby_activity
+        update_lobby_activity(game_id)
+    except Exception:
+        pass
+
     await message.answer(
         f"🎮 Вы присоединились к игре!\n"
         f"Ожидайте начала игры. Создатель запустит её, когда все будут готовы."
@@ -169,8 +175,10 @@ async def cmd_start(message: Message) -> None:
         "4. Создатель запускает игру\n\n"
         "📋 <b>Команды:</b>\n"
         "/game - Создать игру (в группе)\n"
-        "/add_card - Добавить карту (в группе)\n"
-        "/cards - Показать ваши карты\n"
+        "/add_card - Добавить карту (для админов)\n"
+        "/del_card - Удалить карту (для админов)\n"
+        "/cards - Кастомные карты группы\n"
+        "/mycard - Ваша персональная карта\n"
         "/leave - Покинуть игру\n"
         "/status - Статус текущей игры\n"
         "/scenario - Посмотреть сценарий\n"
@@ -452,7 +460,7 @@ async def cmd_leave(message: Message, bot: Bot, session: AsyncSession) -> None:
         await message.answer("❌ Игра уже завершена.")
 
 
-@router.message(Command("cards"))
+@router.message(Command("mycard"))
 async def cmd_my_cards(message: Message, session: AsyncSession) -> None:
     """Show player's current character card."""
     if not message.from_user:
@@ -479,6 +487,17 @@ async def cmd_my_cards(message: Message, session: AsyncSession) -> None:
 
     card_text = format_character_card(character, player.revealed_cards or [])
     await message.answer(card_text, parse_mode="HTML")
+
+
+@router.message(Command("cards"))
+async def cmd_cards_pm(message: Message) -> None:
+    """Explain /cards vs /mycard in PM."""
+    await message.answer(
+        "ℹ️ <b>Информация по картам:</b>\n\n"
+        "• <code>/mycard</code> — Посмотреть вашу карту персонажа в текущей игре.\n"
+        "• <code>/cards</code> — Список кастомных карт группы (используйте в групповом чате).",
+        parse_mode="HTML",
+    )
 
 
 @router.callback_query(ViewCardsCallback.filter())
@@ -598,10 +617,12 @@ async def reveal_card_callback(
                 )
 
         # Announce in group
+        from bot.services.game_engine import CARD_EMOJI
+        emoji = CARD_EMOJI.get(card_key, "📋")
         display_name = f"@{player.username}" if player.username else player.first_name
         await bot.send_message(
             game.chat_id,
-            f"📋 <b>{display_name}</b> раскрыл: <b>{card_name}</b> - {card_value}",
+            f"<b>{display_name}</b> раскрывает карту:\n{emoji} <b>{card_name}</b> — {card_value}",
             parse_mode="HTML",
         )
 

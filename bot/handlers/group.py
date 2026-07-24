@@ -64,6 +64,26 @@ def get_game_creation_lock(chat_id: int) -> asyncio.Lock:
     return _game_creation_locks[chat_id]
 
 
+# Track last activity (joins) in lobby for timer reset
+_lobby_last_activity: dict[int, float] = {}
+
+
+def update_lobby_activity(game_id: int) -> None:
+    """Update last activity timestamp for a lobby to reset auto-cancel timer."""
+    _lobby_last_activity[game_id] = time.time()
+
+
+async def safety_net_unpin_task(
+    bot: Bot, chat_id: int, message_id: int, delay_seconds: int = 10800
+) -> None:
+    """Safety net task to unpin message after long delay (default 3 hours) in case game cleanup fails."""
+    await asyncio.sleep(delay_seconds)
+    try:
+        await bot.unpin_chat_message(chat_id, message_id)
+    except Exception:
+        pass
+
+
 @router.message(Command("game"))
 async def cmd_game(message: Message, bot: Bot, session: AsyncSession) -> None:
     """Create a new game lobby in the group."""
@@ -88,13 +108,31 @@ async def cmd_game(message: Message, bot: Bot, session: AsyncSession) -> None:
             creator_user_id=message.from_user.id,
         )
 
+        # Auto-join creator as first player
+        player_repo = PlayerRepository(session)
+        await player_repo.create(
+            game_session_id=game.id,
+            user_id=message.from_user.id,
+            username=message.from_user.username,
+            first_name=message.from_user.first_name or "Создатель",
+        )
+
+        update_lobby_activity(game.id)
+
+        creator_name = (
+            f"@{message.from_user.username}"
+            if message.from_user.username
+            else message.from_user.first_name
+        )
+
         bot_info = await bot.get_me()
         keyboard = lobby_with_start_keyboard(game.id, bot_info.username or "")
 
         lobby_msg = await message.answer(
             f"🎮 <b>Новая игра «Бункер» создана!</b>\n\n"
             f"👤 Создатель: {message.from_user.mention_html()}\n"
-            f"👥 Игроков: 0/{MAX_PLAYERS}\n\n"
+            f"👥 Игроков: 1/{MAX_PLAYERS}\n\n"
+            f"<b>Участники:</b>\n• {message.from_user.first_name} ({creator_name})\n\n"
             f"Нажмите кнопку ниже, чтобы присоединиться.\n"
             f"Минимум игроков для старта: {MIN_PLAYERS}",
             reply_markup=keyboard,
@@ -104,13 +142,32 @@ async def cmd_game(message: Message, bot: Bot, session: AsyncSession) -> None:
         # Save lobby message ID for later updates
         await game_repo.update(game.id, lobby_message_id=lobby_msg.message_id)
 
+        # Pin lobby message and schedule safety net unpin
+        try:
+            await bot.pin_chat_message(message.chat.id, lobby_msg.message_id, disable_notification=True)
+            asyncio.create_task(
+                safety_net_unpin_task(bot, message.chat.id, lobby_msg.message_id)
+            )
+        except Exception:
+            pass
+
         # Start lobby timeout task
         asyncio.create_task(lobby_timeout_task(game.id, message.chat.id, bot))
 
 
 async def lobby_timeout_task(game_id: int, chat_id: int, bot: Bot) -> None:
-    """Cancel lobby after timeout if game hasn't started."""
-    await asyncio.sleep(LOBBY_TIMEOUT_SECONDS)
+    """Cancel lobby after timeout if game hasn't started, resetting on player joins."""
+    while True:
+        now = time.time()
+        last_activity = _lobby_last_activity.get(game_id, now)
+        elapsed = now - last_activity
+        remaining = LOBBY_TIMEOUT_SECONDS - elapsed
+
+        if remaining <= 0:
+            break
+        await asyncio.sleep(min(remaining, 10))
+
+    _lobby_last_activity.pop(game_id, None)
 
     async with async_session_factory() as session:
         game_repo = GameRepository(session)
@@ -123,6 +180,14 @@ async def lobby_timeout_task(game_id: int, chat_id: int, bot: Bot) -> None:
         # Auto-cancel lobby regardless of player count
         from bot.services.phase_manager import cleanup_game_state
         cleanup_game_state(game_id)
+
+        # Unpin lobby message if pinned
+        if game.lobby_message_id:
+            try:
+                await bot.unpin_chat_message(chat_id, game.lobby_message_id)
+            except Exception:
+                pass
+
         await game_repo.update(game_id, state=GameState.GAME_OVER)
         await session.commit()
 
@@ -240,6 +305,14 @@ async def cancel_game_callback(
             active_timers[game.id] = True
         cleanup_game_state(game.id)
 
+        # Unpin messages
+        for msg_id in (game.lobby_message_id, game.scenario_message_id, game.vote_message_id, game.reveal_message_id):
+            if msg_id:
+                try:
+                    await bot.unpin_chat_message(game.chat_id, msg_id)
+                except Exception:
+                    pass
+
         try:
             await callback.message.edit_text(
                 "🚫 <b>Игра отменена.</b>",
@@ -262,7 +335,7 @@ async def cancel_game_callback(
 async def cmd_add_card(
     message: Message, command: CommandObject, session: AsyncSession
 ) -> None:
-    """Add a custom card to this group's card pool."""
+    """Add a custom card to this group's card pool (admins only)."""
     if not message.from_user or not command.args:
         await message.reply(
             "📝 <b>Использование:</b>\n"
@@ -273,11 +346,22 @@ async def cmd_add_card(
         )
         return
 
+    # Check admin permissions
+    is_admin = False
+    try:
+        member = await message.chat.get_member(message.from_user.id)
+        is_admin = member.status in ("administrator", "creator")
+    except Exception:
+        pass
+
+    if not is_admin:
+        await message.reply("⚠️ Добавлять карты могут только администраторы группы.")
+        return
+
     # Rate limiting
     user_id = message.from_user.id
     now = time.time()
     
-    # Initialize or update timestamps
     timestamps = _add_card_timestamps.get(user_id, [])
     timestamps = [t for t in timestamps if now - t < 60]
     
@@ -289,7 +373,6 @@ async def cmd_add_card(
     timestamps.append(now)
     _add_card_timestamps[user_id] = timestamps
 
-    # Cleanup empty entries periodically across the whole dict
     empty_keys = [k for k, v in _add_card_timestamps.items() if not v or all(now - t >= 60 for t in v)]
     for k in empty_keys:
         if k in _add_card_timestamps:
@@ -300,7 +383,12 @@ async def cmd_add_card(
         await message.reply("⚠️ Укажите категорию и текст карты.")
         return
 
-    category_str, card_text = parts
+    category_str, raw_text = parts
+    raw_text = raw_text.strip()
+
+    if len(raw_text) > 200:
+        await message.reply("⚠️ Слишком длинный текст карты (максимум 200 символов).")
+        return
 
     if category_str.lower() == "action":
         await message.reply("⚠️ Добавление карт действий недоступно.")
@@ -312,15 +400,19 @@ async def cmd_add_card(
         await message.reply(f"⚠️ Неизвестная категория: {category_str}")
         return
 
+    import html
+    # Capitalize first letter and sanitize HTML tags
+    formatted_text = html.escape(raw_text[0].upper() + raw_text[1:])
+
     card_repo = CardRepository(session)
     
-    # Check for duplicates and show details
-    existing = await card_repo.get_by_text(category, card_text.strip())
+    # Check for duplicates (case-insensitive)
+    existing = await card_repo.get_by_text(category, formatted_text)
     if existing:
         await message.reply(
             f"⚠️ <b>Карта уже существует!</b>\n\n"
             f"📁 Категория: <code>{category.value}</code>\n"
-            f"📝 Текст: <i>{existing.text}</i>",
+            f"📝 Текст: <i>{existing.text}</i> [ID: <code>{existing.id}</code>]",
             parse_mode="HTML",
         )
         return
@@ -328,19 +420,65 @@ async def cmd_add_card(
     card = await card_repo.add_custom_card(
         chat_id=message.chat.id,
         category=category,
-        text=card_text.strip(),
+        text=formatted_text,
         created_by_user_id=message.from_user.id,
     )
 
     if card:
-        await message.reply(f"✅ Карта добавлена: <i>{card_text}</i>", parse_mode="HTML")
+        await session.commit()
+        await message.reply(
+            f"✅ Карта добавлена!\n"
+            f"📁 Категория: <code>{category.value}</code>\n"
+            f"📝 Текст: <i>{formatted_text}</i> [ID: <code>{card.id}</code>]",
+            parse_mode="HTML",
+        )
     else:
         await message.reply("⚠️ Не удалось добавить карту.")
 
 
+@router.message(Command("del_card"))
+async def cmd_del_card(
+    message: Message, command: CommandObject, session: AsyncSession
+) -> None:
+    """Delete a custom card by ID (admins only)."""
+    if not message.from_user or not command.args:
+        await message.reply(
+            "📝 <b>Использование:</b>\n"
+            "<code>/del_card ID_карты</code>\n\n"
+            "Посмотреть список и ID карт группы: /cards",
+            parse_mode="HTML",
+        )
+        return
+
+    is_admin = False
+    try:
+        member = await message.chat.get_member(message.from_user.id)
+        is_admin = member.status in ("administrator", "creator")
+    except Exception:
+        pass
+
+    if not is_admin:
+        await message.reply("⚠️ Удалять карты могут только администраторы группы.")
+        return
+
+    try:
+        card_id = int(command.args.strip())
+    except ValueError:
+        await message.reply("⚠️ ID карты должен быть числом.")
+        return
+
+    card_repo = CardRepository(session)
+    deleted = await card_repo.delete_card(card_id)
+    if deleted:
+        await session.commit()
+        await message.reply(f"✅ Карта #{card_id} успешно удалена.")
+    else:
+        await message.reply(f"❌ Карта с ID #{card_id} не найдена.")
+
+
 @router.message(Command("cards"))
 async def cmd_cards(message: Message, session: AsyncSession) -> None:
-    """Show custom cards for this group."""
+    """Show custom cards for this group with IDs."""
     card_repo = CardRepository(session)
     cards = await card_repo.get_all_by_chat(message.chat.id)
 
@@ -348,15 +486,16 @@ async def cmd_cards(message: Message, session: AsyncSession) -> None:
         await message.reply("📭 Нет пользовательских карт. Добавьте через /add_card")
         return
 
-    by_category: dict[CardCategory, list[str]] = {}
+    by_category: dict[CardCategory, list[CustomCard]] = {}
     for card in cards:
         if card.category not in by_category:
             by_category[card.category] = []
-        by_category[card.category].append(card.text)
+        by_category[card.category].append(card)
 
-    lines = ["📋 <b>Карты группы:</b>\n"]
-    for category, texts in by_category.items():
-        lines.append(f"<b>{category.value}:</b> " + ", ".join(texts))
+    lines = ["📋 <b>Кастомные карты группы:</b>\n"]
+    for category, card_list in by_category.items():
+        formatted_list = [f"  • {c.text} [ID: <code>{c.id}</code>]" for c in card_list]
+        lines.append(f"<b>{category.value}:</b>\n" + "\n".join(formatted_list))
 
     await message.reply("\n".join(lines), parse_mode="HTML")
 
@@ -481,8 +620,18 @@ async def start_game_callback(
     # Save scenario_message_id to unpin it later
     await game_repo.update(game.id, scenario_message_id=scenario_msg.message_id)
 
+    # Unpin lobby message if pinned
+    if game.lobby_message_id:
+        try:
+            await bot.unpin_chat_message(game.chat_id, game.lobby_message_id)
+        except Exception:
+            pass
+
     try:
         await bot.pin_chat_message(game.chat_id, scenario_msg.message_id, disable_notification=True)
+        asyncio.create_task(
+            safety_net_unpin_task(bot, game.chat_id, scenario_msg.message_id)
+        )
     except Exception:
         pass
 
@@ -581,6 +730,14 @@ async def admin_action_callback(
                 card_name = CARD_KEY_NAMES.get(card_key, card_key)
                 name = f"@{player.username}" if player.username else player.first_name
                 revealed_info.append(f"{name}: {card_name} — {card_value}")
+                try:
+                    await bot.send_message(
+                        player.user_id,
+                        f"🎲 <b>Ваша карта была раскрыта принудительно:</b>\n<b>{card_name}</b> — {card_value}",
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
 
         await session.commit()
         if revealed_info:
@@ -616,12 +773,32 @@ async def admin_action_callback(
         if kicked:
             await bot.send_message(
                 game.chat_id,
-                f"🚫 <b>Кикнуты:</b> " + ", ".join(kicked),
+                f"🚫 <b>Кикнуты за АФК:</b> " + ", ".join(kicked),
                 parse_mode="HTML",
             )
 
         await callback.answer(f"🚫 Кикнуто: {len(kicked)}")
-        await check_phase_advance(game.id, bot, session)
+
+        # Check if game should end after kicking AFK players
+        is_ended, reason = await game_engine.check_game_end(game.id)
+        if is_ended:
+            await game_engine.end_game(game.id, bot)
+            from bot.services.phase_manager import record_game_end_stats
+            await record_game_end_stats(game.id, session, game.current_round)
+            await session.commit()
+
+            survivors = await player_repo.get_alive_players(game.id)
+            survivor_names = ", ".join(
+                f"@{p.username}" if p.username else p.first_name for p in survivors
+            )
+            await bot.send_message(
+                game.chat_id,
+                f"🏁 <b>ИГРА ОКОНЧЕНА!</b>\n\n{reason}\n\n"
+                f"🎉 <b>Выжившие:</b>\n{survivor_names}",
+                parse_mode="HTML",
+            )
+        else:
+            await check_phase_advance(game.id, bot, session)
 
 
 @router.callback_query(SkipTimerCallback.filter())
@@ -690,3 +867,31 @@ async def start_voting_callback(callback: CallbackQuery, bot: Bot, session: Asyn
 
     await callback.answer("🗳")
     await start_voting(game_id, bot, session)
+
+
+@router.message(Command("rules"))
+async def cmd_rules_group(message: Message) -> None:
+    """Show game rules in group."""
+    from bot.handlers.private import cmd_rules
+    await cmd_rules(message)
+
+
+@router.message(Command("stats"))
+async def cmd_stats_group(message: Message, session: AsyncSession) -> None:
+    """Show user stats in group."""
+    from bot.handlers.private import cmd_stats
+    await cmd_stats(message, session)
+
+
+@router.message(Command("top"))
+async def cmd_top_group(message: Message, session: AsyncSession) -> None:
+    """Show leaderboard in group."""
+    from bot.handlers.private import cmd_top
+    await cmd_top(message, session)
+
+
+@router.message(Command("leave"))
+async def cmd_leave_group(message: Message, bot: Bot, session: AsyncSession) -> None:
+    """Leave game from group."""
+    from bot.handlers.private import cmd_leave
+    await cmd_leave(message, bot, session)

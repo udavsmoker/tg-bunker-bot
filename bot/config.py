@@ -17,7 +17,7 @@ class Settings(BaseSettings):
     MIN_PLAYERS: int = 4
     MAX_PLAYERS: int = 12
     DISCUSSION_TIME_SECONDS: int = 60  # 1 minute discussion
-    VOTING_TIMEOUT_SECONDS: int = 120  # 2 minutes for voting
+    VOTING_TIMEOUT_SECONDS: int = 90  # 90 seconds for voting
     LOBBY_TIMEOUT_SECONDS: int = 120  # 2 minutes lobby timeout
     MESSAGE_DELAY: float = 0.4  # Delay between bot messages
     AFK_REMIND_DELAY_SECONDS: int = 90  # Delay before reminding AFK players

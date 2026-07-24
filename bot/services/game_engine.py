@@ -6,6 +6,7 @@ from typing import Any, Optional
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from bot.services.shuffle_bag import get_or_create_bag
 from database.models import CardCategory, GameSession, GameState, Player
 from database.repositories.cards import CardRepository
 from database.repositories.game import GameRepository
@@ -86,46 +87,56 @@ class GameEngine:
         pool = await self.get_card_pool(chat_id, CardCategory.CATACLYSM)
         if not pool:
             return "Ядерная война уничтожила большую часть человечества"
-        return random.choice(pool)
+        bag = get_or_create_bag(chat_id, "cataclysm", pool)
+        return bag.draw()
 
     async def generate_bunker(self, chat_id: int) -> str:
         """Generate random bunker conditions."""
         pool = await self.get_card_pool(chat_id, CardCategory.BUNKER)
         if not pool:
             return "Стандартный бункер на 1 год, запасы еды и воды ограничены"
-        return random.choice(pool)
+        bag = get_or_create_bag(chat_id, "bunker", pool)
+        return bag.draw()
 
-    async def generate_character(self, chat_id: int) -> dict[str, Any]:
-        """Generate a complete character card set for a player."""
+    async def generate_character(
+        self, chat_id: int, used_cards: dict[str, set[str]] | None = None
+    ) -> dict[str, Any]:
+        """Generate a complete character card set for a player.
+        
+        Args:
+            chat_id: Group chat ID for loading card pools.
+            used_cards: Dict of {category: set of already assigned values}
+                        to avoid duplicates across players in the same game.
+        """
+        if used_cards is None:
+            used_cards = {}
         character: dict[str, Any] = {}
 
-        # Profession
-        professions = await self.get_card_pool(chat_id, CardCategory.PROFESSION)
-        character["profession"] = random.choice(professions) if professions else "Неизвестно"
+        # Categories to generate with shuffle bags
+        categories = [
+            ("profession", CardCategory.PROFESSION, "Неизвестно"),
+            ("health", CardCategory.HEALTH, "Абсолютно здоров"),
+            ("phobia", CardCategory.PHOBIA, "Отсутствует"),
+            ("trait", CardCategory.TRAIT, "Обычный человек"),
+            ("hobby", CardCategory.HOBBY, "Без хобби"),
+            ("baggage", CardCategory.BAGGAGE, "Пустой рюкзак"),
+        ]
+
+        for key, category, fallback in categories:
+            pool = await self.get_card_pool(chat_id, category)
+            if not pool:
+                character[key] = fallback
+                continue
+
+            bag = get_or_create_bag(chat_id, key, pool)
+            excluded = used_cards.get(key, set())
+            value = bag.draw(exclude=excluded)
+            character[key] = value
+            used_cards.setdefault(key, set()).add(value)
 
         # Age and Gender (bio - revealed together in round 1)
-        character["age"] = random.randint(1, 100)
+        character["age"] = random.randint(15, 80)
         character["gender"] = random.choice(["Мужчина", "Женщина"])
-
-        # Health
-        health_pool = await self.get_card_pool(chat_id, CardCategory.HEALTH)
-        character["health"] = random.choice(health_pool) if health_pool else "Абсолютно здоров"
-
-        # Phobia
-        phobia_pool = await self.get_card_pool(chat_id, CardCategory.PHOBIA)
-        character["phobia"] = random.choice(phobia_pool) if phobia_pool else "Отсутствует"
-
-        # Trait
-        trait_pool = await self.get_card_pool(chat_id, CardCategory.TRAIT)
-        character["trait"] = random.choice(trait_pool) if trait_pool else "Обычный человек"
-
-        # Hobby
-        hobby_pool = await self.get_card_pool(chat_id, CardCategory.HOBBY)
-        character["hobby"] = random.choice(hobby_pool) if hobby_pool else "Без хобби"
-
-        # Baggage
-        baggage_pool = await self.get_card_pool(chat_id, CardCategory.BAGGAGE)
-        character["baggage"] = random.choice(baggage_pool) if baggage_pool else "Пустой рюкзак"
 
         return character
 
@@ -154,25 +165,12 @@ class GameEngine:
         )
 
         # Generate character cards for all players
+        # Track used cards across all players to avoid duplicates
+        used_cards: dict[str, set[str]] = {}
         players = await self.player_repo.get_alive_players(game_session_id)
-        used_professions: set[str] = set()
 
         for player in players:
-            character = await self.generate_character(game.chat_id)
-
-            # Try to avoid duplicate professions
-            attempts = 0
-            while character["profession"] in used_professions and attempts < 10:
-                professions = await self.get_card_pool(
-                    game.chat_id, CardCategory.PROFESSION
-                )
-                available = [p for p in professions if p not in used_professions]
-                if available:
-                    character["profession"] = random.choice(available)
-                    break
-                attempts += 1
-
-            used_professions.add(character["profession"])
+            character = await self.generate_character(game.chat_id, used_cards)
 
             await self.player_repo.update(
                 player.id,
@@ -352,11 +350,13 @@ class GameEngine:
         """End the game."""
         from bot.services.phase_manager import cleanup_game_state
         game = await self.game_repo.get_by_id(game_session_id)
-        if game and game.scenario_message_id and bot:
-            try:
-                await bot.unpin_chat_message(game.chat_id, game.scenario_message_id)
-            except Exception:
-                pass
+        if game and bot:
+            for msg_id in (game.lobby_message_id, game.scenario_message_id, game.vote_message_id, game.reveal_message_id):
+                if msg_id:
+                    try:
+                        await bot.unpin_chat_message(game.chat_id, msg_id)
+                    except Exception:
+                        pass
                 
         await self.game_repo.update(game_session_id, state=GameState.GAME_OVER)
         cleanup_game_state(game_session_id)
@@ -385,7 +385,10 @@ CARD_LABELS = {
 
 
 def format_character_card(character: dict, revealed: list[str]) -> str:
-    """Format a character card for display in DMs with clear visual styling."""
+    """Format a character card for display in DMs with clear visual styling.
+    
+    Values are on separate lines with indent for better readability.
+    """
     lines = ["🎭 <b>Ваш персонаж</b>", "━━━━━━━━━━━━━━━"]
 
     def fmt(key: str, value: Any) -> str:
@@ -393,8 +396,8 @@ def format_character_card(character: dict, revealed: list[str]) -> str:
         label = CARD_LABELS.get(key, key)
         is_revealed = key in revealed or (key in ("age", "gender") and "bio" in revealed)
         if is_revealed:
-            return f"✅ {emoji} <b>{label}:</b> {value}"
-        return f"🔒 {emoji} <b>{label}:</b> <tg-spoiler>{value}</tg-spoiler>"
+            return f"✅ {emoji} <b>{label}</b>\n      {value}"
+        return f"🔒 {emoji} <b>{label}</b>\n      <tg-spoiler>{value}</tg-spoiler>"
 
     # Bio (gender + age shown together)
     gender = character.get("gender", "?")
@@ -402,9 +405,9 @@ def format_character_card(character: dict, revealed: list[str]) -> str:
     bio_value = f"{gender}, {age} лет"
     bio_revealed = "bio" in revealed
     if bio_revealed:
-        lines.append(f"✅ 👤 <b>Пол/Возраст:</b> {bio_value}")
+        lines.append(f"✅ 👤 <b>Пол/Возраст</b>\n      {bio_value}")
     else:
-        lines.append(f"🔒 👤 <b>Пол/Возраст:</b> <tg-spoiler>{bio_value}</tg-spoiler>")
+        lines.append(f"🔒 👤 <b>Пол/Возраст</b>\n      <tg-spoiler>{bio_value}</tg-spoiler>")
 
     lines.append(fmt("profession", character.get("profession", "?")))
     lines.append(fmt("health", character.get("health", "?")))
@@ -421,7 +424,12 @@ def format_character_card(character: dict, revealed: list[str]) -> str:
 
 
 def format_revealed_info(player: Player) -> str:
-    """Format publicly revealed info about a player for group chat."""
+    """Format publicly revealed info about a player for group chat.
+    
+    Cards are shown in chronological order (order they were revealed).
+    The last revealed card is underlined for visibility.
+    Each player's info is wrapped in an expandable blockquote.
+    """
     if not player.character_data:
         return "Информация недоступна"
 
@@ -429,35 +437,39 @@ def format_revealed_info(player: Player) -> str:
     character = player.character_data
 
     display_name = f"@{player.username}" if player.username else player.first_name
-    lines = [f"<b>{display_name}</b>"]
 
-    # Bio (gender + age)
-    if "bio" in revealed:
-        gender = character.get("gender", "?")
-        age = character.get("age", "?")
-        lines.append(f"  👤 {gender}, {age} лет")
-
-    if "profession" in revealed:
-        lines.append(f"  💼 {character.get('profession', '?')}")
-    if "health" in revealed:
-        lines.append(f"  ❤️ {character.get('health', '?')}")
-    if "phobia" in revealed:
-        lines.append(f"  😨 {character.get('phobia', '?')}")
-    if "trait" in revealed:
-        lines.append(f"  🎭 {character.get('trait', '?')}")
-    if "hobby" in revealed:
-        lines.append(f"  🎯 {character.get('hobby', '?')}")
-    if "baggage" in revealed:
-        lines.append(f"  🎒 {character.get('baggage', '?')}")
-
-    if len(lines) == 1:
+    if not revealed:
         return f"{display_name}: <i>ещё ничего не раскрыто</i>"
 
-    return "\n".join(lines)
+    # Build cards in chronological order (order in revealed list)
+    card_lines = []
+    last_card = revealed[-1] if revealed else None
+
+    for card_key in revealed:
+        emoji = CARD_EMOJI.get(card_key, "📋")
+        is_last = card_key == last_card
+
+        if card_key == "bio":
+            gender = character.get("gender", "?")
+            age = character.get("age", "?")
+            value = f"{gender}, {age} лет"
+        else:
+            value = str(character.get(card_key, "?"))
+
+        if is_last:
+            card_lines.append(f"{emoji} <u>{value}</u>")
+        else:
+            card_lines.append(f"{emoji} {value}")
+
+    inner = "\n".join(card_lines)
+    return f"<b>{display_name}</b>\n<blockquote expandable>{inner}</blockquote>"
 
 
 def format_full_card(player: Player, is_survivor: bool = False) -> str:
-    """Format complete character card for game end reveal."""
+    """Format complete character card for game end reveal.
+    
+    Wrapped in expandable blockquote to keep messages compact.
+    """
     if not player.character_data:
         return "Информация недоступна"
 
@@ -468,18 +480,18 @@ def format_full_card(player: Player, is_survivor: bool = False) -> str:
     gender = character.get("gender", "?")
     age = character.get("age", "?")
 
-    lines = [
-        f"<b>{display_name}</b> — {status}",
-        f"  👤 {gender}, {age} лет",
-        f"  💼 {character.get('profession', '?')}",
-        f"  ❤️ {character.get('health', '?')}",
-        f"  😨 {character.get('phobia', '?')}",
-        f"  🎭 {character.get('trait', '?')}",
-        f"  🎯 {character.get('hobby', '?')}",
-        f"  🎒 {character.get('baggage', '?')}",
+    inner_lines = [
+        f"👤 {gender}, {age} лет",
+        f"💼 {character.get('profession', '?')}",
+        f"❤️ {character.get('health', '?')}",
+        f"😨 {character.get('phobia', '?')}",
+        f"🎭 {character.get('trait', '?')}",
+        f"🎯 {character.get('hobby', '?')}",
+        f"🎒 {character.get('baggage', '?')}",
     ]
+    inner = "\n".join(inner_lines)
 
-    return "\n".join(lines)
+    return f"<b>{display_name}</b> — {status}\n<blockquote expandable>{inner}</blockquote>"
 
 
 def format_game_status(
