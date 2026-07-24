@@ -401,13 +401,17 @@ async def cmd_add_card(
         return
 
     import html
-    # Capitalize first letter and sanitize HTML tags
-    formatted_text = html.escape(raw_text[0].upper() + raw_text[1:])
+    # Normalize: strip, collapse extra whitespace, capitalize first letter, lowercase rest
+    normalized = " ".join(raw_text.strip().split())
+    if not normalized:
+        await message.reply("⚠️ Текст карты не может быть пустым.")
+        return
+    formatted_text = html.escape(normalized.capitalize())
 
     card_repo = CardRepository(session)
     
     # Check for duplicates (case-insensitive)
-    existing = await card_repo.get_by_text(category, formatted_text)
+    existing = await card_repo.get_by_text(message.chat.id, category, formatted_text)
     if existing:
         await message.reply(
             f"⚠️ <b>Карта уже существует!</b>\n\n"

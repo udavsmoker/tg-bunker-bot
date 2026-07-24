@@ -55,16 +55,16 @@ class CardRepository:
         )
         return list(result.scalars().all())
 
-    async def get_by_text(self, category: CardCategory, text: str) -> Optional[CustomCard]:
-        """Check if card with given category and text exists (case-insensitive)."""
-        from sqlalchemy import func
-        result = await self.session.execute(
-            select(CustomCard).where(
-                CustomCard.category == category,
-                func.lower(CustomCard.text) == text.lower().strip(),
-            )
-        )
-        return result.scalars().first()
+    async def get_by_text(
+        self, chat_id: int, category: CardCategory, text: str
+    ) -> Optional[CustomCard]:
+        """Check if card with given chat, category and text exists (case-insensitive with Unicode support)."""
+        cards = await self.get_by_chat_and_category(chat_id, category)
+        target = " ".join(text.strip().split()).lower()
+        for card in cards:
+            if " ".join(card.text.strip().split()).lower() == target:
+                return card
+        return None
 
     async def delete_card(self, card_id: int) -> bool:
         card = await self.session.get(CustomCard, card_id)
