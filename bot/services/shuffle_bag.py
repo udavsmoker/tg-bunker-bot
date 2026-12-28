@@ -40,14 +40,20 @@ class ShuffleBag:
         """
         if exclude:
             # Try to find a non-excluded item in the current bag
-            available = [item for item in self._bag if item not in exclude]
+            available = [
+                item for item in self._bag if getattr(item, "text", item) not in exclude
+            ]
             if available:
                 chosen = random.choice(available)
                 self._bag.remove(chosen)
                 return chosen
             
             # Bag exhausted for non-excluded items, try from full pool
-            all_available = [item for item in self._original_items if item not in exclude]
+            all_available = [
+                item
+                for item in self._original_items
+                if getattr(item, "text", item) not in exclude
+            ]
             if all_available:
                 # Refill and pick from available
                 self._refill()

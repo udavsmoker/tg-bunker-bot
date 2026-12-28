@@ -4,12 +4,15 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.services.game_engine import (
+    CardDefinition,
     GameEngine,
     format_character_card,
     get_kick_allowed_round,
     get_survivor_count,
+    load_global_cards,
 )
-from database.models import GameSession, GameState, Player
+from bot.services.shuffle_bag import ShuffleBag
+from database.models import CardCategory, GameSession, GameState, Player
 from database.repositories.game import GameRepository
 from database.repositories.player import PlayerRepository
 
@@ -50,6 +53,48 @@ class TestKickAllowedRound:
         # 6+ players can kick earlier
         assert get_kick_allowed_round(6) == 3
         assert get_kick_allowed_round(10) == 3
+
+
+class TestGlobalCards:
+    def test_card_restrictions_are_metadata(self):
+        cards = load_global_cards("health")
+
+        age_restricted = next(card for card in cards if card.text == "Бесплодие")
+        age_restricted_21 = next(
+            card
+            for card in cards
+            if card.text == "Наркотическая зависимость (в ремиссии)"
+        )
+        content_warning = next(
+            card for card in cards if card.text == "Носитель смертельной инфекции"
+        )
+
+        assert age_restricted.minimum_age == 18
+        assert age_restricted.content_warning is False
+        assert age_restricted_21.minimum_age == 21
+        assert content_warning.minimum_age is None
+        assert content_warning.content_warning is True
+        assert all("[18+]" not in card.text and "[!]" not in card.text for card in cards)
+
+    @pytest.mark.parametrize("category", [category.value for category in CardCategory])
+    def test_card_text_has_no_inline_classification(self, category):
+        cards = load_global_cards(category)
+
+        assert cards
+        assert all(
+            not card.text.startswith(("[18+]", "[21+]", "[!]"))
+            for card in cards
+        )
+
+    def test_shuffle_bag_excludes_used_card_text(self):
+        bag = ShuffleBag(
+            [
+                CardDefinition(text="already used"),
+                CardDefinition(text="available"),
+            ]
+        )
+
+        assert bag.draw(exclude={"already used"}).text == "available"
 
 
 class TestFormatCharacterCard:
@@ -123,6 +168,10 @@ class TestGameEngine:
         assert "trait" in character
         assert "hobby" in character
         assert "baggage" in character
+        assert all(
+            isinstance(character[key], str)
+            for key in ("profession", "health", "phobia", "trait", "hobby", "baggage")
+        )
         
         # Age should be in valid range
         assert 1 <= character["age"] <= 100

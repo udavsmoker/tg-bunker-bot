@@ -1,6 +1,7 @@
 import json
 import logging
 import random
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
@@ -18,7 +19,37 @@ logger = logging.getLogger(__name__)
 CARDS_DIR = Path(__file__).resolve().parent.parent.parent / "data" / "cards"
 
 
-def load_global_cards(category: str) -> list[Any]:
+@dataclass(frozen=True)
+class CardDefinition:
+    text: str
+    minimum_age: int | None = None
+    content_warning: bool = False
+
+
+def _parse_card(data: Any) -> CardDefinition:
+    if isinstance(data, str):
+        return CardDefinition(text=data)
+    if not isinstance(data, dict) or not isinstance(data.get("text"), str):
+        raise ValueError("Card must be a string or an object with a text field")
+
+    minimum_age = data.get("minimum_age")
+    if minimum_age is not None and (
+        isinstance(minimum_age, bool) or not isinstance(minimum_age, int)
+    ):
+        raise ValueError("Card minimum_age must be an integer")
+
+    content_warning = data.get("content_warning", False)
+    if not isinstance(content_warning, bool):
+        raise ValueError("Card content_warning must be a boolean")
+
+    return CardDefinition(
+        text=data["text"],
+        minimum_age=minimum_age,
+        content_warning=content_warning,
+    )
+
+
+def load_global_cards(category: str) -> list[CardDefinition]:
     """Load cards from JSON file."""
     file_path = CARDS_DIR / f"{category}.json"
     if not file_path.exists():
@@ -27,8 +58,11 @@ def load_global_cards(category: str) -> list[Any]:
     try:
         with open(file_path, encoding="utf-8") as f:
             data = json.load(f)
-            logger.debug(f"Loaded {len(data)} cards from {category}.json")
-            return data
+            if not isinstance(data, list):
+                raise ValueError("Card file must contain a list")
+            cards = [_parse_card(card) for card in data]
+            logger.debug(f"Loaded {len(cards)} cards from {category}.json")
+            return cards
     except Exception as e:
         logger.error(f"Failed to load {file_path}: {e}")
         return []
@@ -69,7 +103,7 @@ class GameEngine:
 
     async def get_card_pool(
         self, chat_id: int, category: CardCategory
-    ) -> list[str]:
+    ) -> list[CardDefinition]:
         """Get combined card pool: global + custom cards for this chat."""
         # Load global cards
         global_cards = load_global_cards(category.value)
@@ -78,7 +112,7 @@ class GameEngine:
         custom_cards = await self.card_repo.get_by_chat_and_category(
             chat_id, category
         )
-        custom_texts = [c.text for c in custom_cards]
+        custom_texts = [CardDefinition(text=c.text) for c in custom_cards]
 
         return global_cards + custom_texts
 
@@ -88,7 +122,7 @@ class GameEngine:
         if not pool:
             return "Ядерная война уничтожила большую часть человечества"
         bag = get_or_create_bag(chat_id, "cataclysm", pool)
-        return bag.draw()
+        return bag.draw().text
 
     async def generate_bunker(self, chat_id: int) -> str:
         """Generate random bunker conditions."""
@@ -96,7 +130,7 @@ class GameEngine:
         if not pool:
             return "Стандартный бункер на 1 год, запасы еды и воды ограничены"
         bag = get_or_create_bag(chat_id, "bunker", pool)
-        return bag.draw()
+        return bag.draw().text
 
     async def generate_character(
         self, chat_id: int, used_cards: dict[str, set[str]] | None = None
@@ -130,7 +164,7 @@ class GameEngine:
 
             bag = get_or_create_bag(chat_id, key, pool)
             excluded = used_cards.get(key, set())
-            value = bag.draw(exclude=excluded)
+            value = bag.draw(exclude=excluded).text
             character[key] = value
             used_cards.setdefault(key, set()).add(value)
 
